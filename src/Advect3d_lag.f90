@@ -12,7 +12,8 @@ subroutine Advect3d_lag (ierr)
 
   integer ierr
   double precision dx,dy,advect_dt
-  double precision :: dtime_in, dtime_out
+  double precision :: dtime_in, dtime_out, dtime_start
+  double precision :: t_advect, t_locate, t_update, t_toeul
 
   dx=xl/(nx-1)
   dy=yl/(ny-1)
@@ -27,33 +28,41 @@ subroutine Advect3d_lag (ierr)
   !  write(*,'(a,x,i6,x,f9.3,x,f13.3,x,f13.3)') 'Advection 3d step,advect_dt',step,advect_dt,totaltime,totaltime_before_advection
   totaltime_before_advection=totaltime
 
-  write(*,*) '================= start advection ======================'
+  lag_nout          = 0
+  lag_ninject       = 0
+  lag_nremove       = 0
+  lag_nwarn_maxelev = 0
+  lag_max_overshoot = 0.d0
+  dtime_start = omp_get_wtime()
+
   dtime_in = omp_get_wtime()
   call advect_cloud(advect_dt,ierr)
   dtime_out = omp_get_wtime()
-  write(*,*) 'advect_cloud ',dtime_out-dtime_in,' s'
+  t_advect = dtime_out-dtime_in
 
   dtime_in = omp_get_wtime()
   call locate_cloud(ierr)
   dtime_out = omp_get_wtime()
-  write(*,*) 'locate_cloud ',dtime_out-dtime_in,' s'
+  t_locate = dtime_out-dtime_in
 
   dtime_in = omp_get_wtime()
   call update_cloud(advect_dt,ierr)
   dtime_out = omp_get_wtime()
-  write(*,*) 'update_cloud ',dtime_out-dtime_in,' s'
-
-!  dtime_in = omp_get_wtime()
-!  call locate_cloud(ierr)
-!  dtime_out = omp_get_wtime()
-!  write(*,*) 'locate_cloud ',dtime_out-dtime_in,' s'
+  t_update = dtime_out-dtime_in
 
   dtime_in = omp_get_wtime()
   call cloud_to_eul(ierr)
   dtime_out = omp_get_wtime()
-  write(*,*) 'cloud_to_eul ',dtime_out-dtime_in,' s'
+  t_toeul = dtime_out-dtime_in
 
-  write(*,*) '================= end advection ======================'
+  ! one-line summary per advection step
+  write(*,'(a,i7,a,i10,a,i8,a,i6,a,i6,a,i6,a,2i4,a,f8.3,a)') &
+       'Lag-advect step',step+1,': npcl=',cl%npcl,' moved=',cl%nleaving,' out=',lag_nout, &
+       ' inj=',lag_ninject,' rem=',lag_nremove,' nn/cell=',minval(grid%nn),maxval(grid%nn), &
+       ' t=',omp_get_wtime()-dtime_start,' s'
+  if (lag_nwarn_maxelev > 0) write(*,'(a,i8,a,es10.3,a)') &
+       '  WARNING cloud_to_eul: h > max particle elevation at',lag_nwarn_maxelev,' nodes, max overshoot',lag_max_overshoot,' m'
+  if (lag_verbose) write(*,'(a,4f9.4,a)') '  times advect/locate/update/to_eul:',t_advect,t_locate,t_update,t_toeul,' s'
 
   !call write_cell(2410)
 
@@ -339,7 +348,9 @@ subroutine locate_cloud (ierr)
      icy=floor(cl%y(ip)/dy)+1
      if (icx>ncellx .or. icx<1 .or. icy>ncelly .or. icy<1) then
        cl%active(ip)        = .false.
+       !$omp critical
        grid%nn(cl%cell(ip)) = grid%nn(cl%cell(ip)) - 1
+       !$omp end critical
        cycle
      endif
      ic = icx + (icy-1)*ncellx
@@ -352,9 +363,12 @@ subroutine locate_cloud (ierr)
   enddo
   !$omp end parallel do
 
-  write(*,'(a,1i15)')    'nb points changing cell :', cl%nleaving
-  write(*,'(a,1i15)')    'nb points outside       :', cl%npcl-count(cl%active)
-  
+  lag_nout = cl%npcl-count(cl%active)
+  if (lag_verbose) then
+    write(*,'(a,1i15)')    'nb points changing cell :', cl%nleaving
+    write(*,'(a,1i15)')    'nb points outside       :', lag_nout
+  endif
+
   if (count(cl%active)<cl%npcl) then
     call cloud_trim (ierr)
   endif
@@ -388,7 +402,7 @@ subroutine locate_cloud (ierr)
     grid%pair(grid%nn(ic),ic)     = ip
   enddo
 
-  write(*,'(a,2i15)')    'located grid%nn min/max',minval(grid%nn),maxval(grid%nn)
+  if (lag_verbose) write(*,'(a,2i15)')    'located grid%nn min/max',minval(grid%nn),maxval(grid%nn)
 
   endif ! cl%nleaving > 0
     
@@ -456,7 +470,7 @@ subroutine cloud_trim (ierr)
 
   nout=cl%npcl-count(cl%active)
   
-  write(*,'(a,i5)') 'cloud pts advected outside:',nout 
+  if (lag_verbose) write(*,'(a,i5)') 'cloud pts advected outside:',nout
   
   npcl_new = cl%npcl-nout
   
@@ -570,12 +584,14 @@ subroutine update_cloud (advect_dt,ierr)
   !$omp end parallel do
   !end do
 
-  write(*,'(a,i6,a,i6)') 'injecting ',ninject,' cloud points, maxpercell',maxval(ninject_per_cell)
-  write(*,'(a,i6,a,i6)') 'removing  ',nremove,' cloud points, maxpercell',maxval(nremove_per_cell)
+  if (lag_verbose) write(*,'(a,i6,a,i6)') 'injecting ',ninject,' cloud points, maxpercell',maxval(ninject_per_cell)
+  if (lag_verbose) write(*,'(a,i6,a,i6)') 'removing  ',nremove,' cloud points, maxpercell',maxval(nremove_per_cell)
 
+  lag_ninject = ninject
+  lag_nremove = nremove
   npcl_new = cl%npcl + ninject-nremove
 
-  write(*,'(a,2i9)') 'npcl new/old =',npcl_new,cl%npcl
+  if (lag_verbose) write(*,'(a,2i9)') 'npcl new/old =',npcl_new,cl%npcl
 
 
   !injection ---------------------------------------------------------------------------
@@ -660,7 +676,7 @@ subroutine update_cloud (advect_dt,ierr)
                 N3=0.25d0*(1.d0+r)*(1.d0+s) 
                 N4=0.25d0*(1.d0-r)*(1.d0+s) 
                 clinject%h(counter_inject)     = N1 * hnode1     + N2 * hnode2     + N3 * hnode3     + N4 * hnode4
-                clinject%b(counter_inject)     = N1 * b(grid%icon(1,ic))     + N2 * b(grid%icon(2,ic))     + N3 * b(grid%icon(3,ic))     + N4 * b(grid%icon(4,ic))
+                clinject%b(counter_inject)     = N1 * (b(grid%icon(1,ic)) + advect_dt*u(grid%icon(1,ic)))     + N2 * (b(grid%icon(2,ic)) + advect_dt*u(grid%icon(2,ic)))     + N3 * (b(grid%icon(3,ic)) + advect_dt*u(grid%icon(3,ic)))     + N4 * (b(grid%icon(4,ic)) + advect_dt*u(grid%icon(4,ic)))
                 clinject%etot(counter_inject)  = N1 * etot(grid%icon(1,ic))  + N2 * etot(grid%icon(2,ic))  + N3 * etot(grid%icon(3,ic))  + N4 * etot(grid%icon(4,ic))
                 clinject%erate(counter_inject) = N1 * erate(grid%icon(1,ic)) + N2 * erate(grid%icon(2,ic)) + N3 * erate(grid%icon(3,ic)) + N4 * erate(grid%icon(4,ic))
     
@@ -713,7 +729,7 @@ subroutine update_cloud (advect_dt,ierr)
                 N3=0.25d0*(1.d0+r)*(1.d0+s) 
                 N4=0.25d0*(1.d0-r)*(1.d0+s) 
                 cl%h(grid%pair(k,ic))     = N1 * hnode1     + N2 * hnode2     + N3 * hnode3     + N4 * hnode4
-                cl%b(grid%pair(k,ic))     = N1 * b(grid%icon(1,ic))     + N2 * b(grid%icon(2,ic))     + N3 * b(grid%icon(3,ic))     + N4 * b(grid%icon(4,ic))
+                cl%b(grid%pair(k,ic))     = N1 * (b(grid%icon(1,ic)) + advect_dt*u(grid%icon(1,ic)))     + N2 * (b(grid%icon(2,ic)) + advect_dt*u(grid%icon(2,ic)))     + N3 * (b(grid%icon(3,ic)) + advect_dt*u(grid%icon(3,ic)))     + N4 * (b(grid%icon(4,ic)) + advect_dt*u(grid%icon(4,ic)))
                 cl%etot(grid%pair(k,ic))  = N1 * etot(grid%icon(1,ic))  + N2 * etot(grid%icon(2,ic))  + N3 * etot(grid%icon(3,ic))  + N4 * etot(grid%icon(4,ic))
                 cl%erate(grid%pair(k,ic)) = N1 * erate(grid%icon(1,ic)) + N2 * erate(grid%icon(2,ic)) + N3 * erate(grid%icon(3,ic)) + N4 * erate(grid%icon(4,ic))
                 cl%b(grid%pair(k,ic))     = min(cl%b(grid%pair(k,ic)),cl%h(grid%pair(k,ic)))
@@ -759,7 +775,7 @@ subroutine update_cloud (advect_dt,ierr)
                     htemp(ntemp) = h(inode1) + advect_dt*u(inode1)
                     if (htemp(ntemp)>highestnode) highestnode=htemp(ntemp)
                     if (htemp(ntemp)<lowestnode) lowestnode=htemp(ntemp)
-                    btemp(ntemp) = b(inode1)
+                    btemp(ntemp) = b(inode1) + advect_dt*u(inode1)
                     etottemp(ntemp)  = etot(inode1)
                     eratetemp(ntemp) = erate(inode1)
    
@@ -772,7 +788,7 @@ subroutine update_cloud (advect_dt,ierr)
                        htemp(ntemp) = h(inode4) + advect_dt*u(inode4)
                        if (htemp(ntemp)>highestnode) highestnode=htemp(ntemp)
                        if (htemp(ntemp)<lowestnode) lowestnode=htemp(ntemp)
-                       btemp(ntemp) = b(inode4)
+                       btemp(ntemp) = b(inode4) + advect_dt*u(inode4)
                        etottemp(ntemp)  = etot(inode4)
                        eratetemp(ntemp) = erate(inode4)
                     endif
@@ -786,7 +802,7 @@ subroutine update_cloud (advect_dt,ierr)
                        htemp(ntemp) = h(inode2) + advect_dt*u(inode2) 
                        if (htemp(ntemp)>highestnode) highestnode=htemp(ntemp)
                        if (htemp(ntemp)<lowestnode) lowestnode=htemp(ntemp)
-                       btemp(ntemp) = b(inode2)
+                       btemp(ntemp) = b(inode2) + advect_dt*u(inode2)
                        etottemp(ntemp)  = etot(inode2)
                        eratetemp(ntemp) = erate(inode2)
                        if (jk==3) then
@@ -798,7 +814,7 @@ subroutine update_cloud (advect_dt,ierr)
                           htemp(ntemp) = h(inode3) + advect_dt*u(inode3) 
                           if (htemp(ntemp)>highestnode) highestnode=htemp(ntemp)
                           if (htemp(ntemp)<lowestnode) lowestnode=htemp(ntemp)
-                          btemp(ntemp) = b(inode3)
+                          btemp(ntemp) = b(inode3) + advect_dt*u(inode3)
                           etottemp(ntemp)  = etot(inode3)
                           eratetemp(ntemp) = erate(inode3)
                        endif
@@ -882,7 +898,7 @@ subroutine update_cloud (advect_dt,ierr)
     !!! omp end parallel do
 
     if (counter_inject /= ninject) stop 'pb inject in update_cloud_structure'
-    write(*,'(a,F7.3,a,F7.3,a,F7.3,a)') 'Method for interpolation during injection: shape function = ', (float(counter_interpolated)/float(ninject))*100.d0, &
+    if (lag_verbose) write(*,'(a,F7.3,a,F7.3,a,F7.3,a)') 'Method for interpolation during injection: shape function = ', (float(counter_interpolated)/float(ninject))*100.d0, &
                                         ' %, average = ', (float(counter_averaged)/float(ninject))*100.d0, &
                                         ' %, closest = ', (float(counter_closest)/float(ninject))*100.d0,' %'
 
@@ -1013,7 +1029,7 @@ subroutine update_cloud (advect_dt,ierr)
 
   if (sum(grid%nn)/=cl%npcl) stop 'pb grid%nn in update_cloud (2)'
 
-  write(*,'(a,2i15)')    'located grid%nn min/max',minval(grid%nn),maxval(grid%nn)
+  if (lag_verbose) write(*,'(a,2i15)')    'located grid%nn min/max',minval(grid%nn),maxval(grid%nn)
 
   endif !if (ninject>0 .or. nremove>0) then
 
@@ -2567,8 +2583,12 @@ subroutine cloud_to_eul (ierr)
   integer, dimension(4) :: pair
   double precision ymin,xmin,ymax,xmax,r,s,N1,N2,N3,N4, dx, dy, maxelev 
   integer counter_interpolated, counter_averaged, counter_closest
+  integer nwarn
+  double precision maxover
 
   ierr   = 0
+  nwarn  = 0
+  maxover = 0.d0
   ncellx = nx-1
   ncelly = ny-1
   ncell  = ncellx*ncelly
@@ -2581,7 +2601,7 @@ subroutine cloud_to_eul (ierr)
   counter_closest=0
   cl%closest_node = -1
 
-  !$omp parallel do shared(nn,nx,ncell,grid,cl,rcutlim,h,b,etot,erate) private(counter,i,j,icell,distmin,nneighbours,k,ic,distmincell,ip,dist,pair,ichoice2,xcell,ycell,ichoice,xip,yip,xmin,xmax,r,ymin,ymax,s,N1,N2,N3,N4) reduction(+:counter_averaged,counter_closest,counter_interpolated)
+  !$omp parallel do shared(nn,nx,ncell,grid,cl,rcutlim,h,b,etot,erate) private(counter,i,j,icell,distmin,nneighbours,k,ic,distmincell,ip,dist,pair,ichoice2,xcell,ycell,ichoice,xip,yip,xmin,xmax,r,ymin,ymax,s,N1,N2,N3,N4,maxelev) reduction(+:counter_averaged,counter_closest,counter_interpolated,nwarn) reduction(max:maxover)
   do counter=1,nn
     j        = ceiling(real(counter)/real(nx))
     i        = counter - (j-1)*nx
@@ -2655,13 +2675,18 @@ subroutine cloud_to_eul (ierr)
         N4=0.25d0*(1.d0-r)*(1.d0+s) 
         h(counter)     = N1 * cl%h(pair(1))     + N2 * cl%h(pair(2))     + N3 * cl%h(pair(3))     + N4 * cl%h(pair(4))
         if (h(counter)>maxelev+epsilon(maxelev)) then
-          write(*,*) 'WARNING: something weird with shape function h(counter) > maxelev ', h(counter), maxelev
-          write(*,*) '4 closest particles coordinates are :'
-          do k=1,4
-            write(*,*) 'xcell ',k,xcell(k)
-            write(*,*) 'ycell ',k,ycell(k)
-            write(*,*) 'h     ',k,cl%h(pair(k))
-          enddo
+          ! counted here, reported as a single summary line in Advect3d_lag
+          nwarn   = nwarn + 1
+          maxover = max(maxover, h(counter)-maxelev)
+          if (lag_verbose) then
+            write(*,*) 'WARNING: something weird with shape function h(counter) > maxelev ', h(counter), maxelev
+            write(*,*) '4 closest particles coordinates are :'
+            do k=1,4
+              write(*,*) 'xcell ',k,xcell(k)
+              write(*,*) 'ycell ',k,ycell(k)
+              write(*,*) 'h     ',k,cl%h(pair(k))
+            enddo
+          endif
         endif
         b(counter)     = N1 * cl%b(pair(1))     + N2 * cl%b(pair(2))     + N3 * cl%b(pair(3))     + N4 * cl%b(pair(4))
         etot(counter)  = N1 * cl%etot(pair(1))  + N2 * cl%etot(pair(2))  + N3 * cl%etot(pair(3))  + N4 * cl%etot(pair(4))
@@ -2695,7 +2720,10 @@ subroutine cloud_to_eul (ierr)
   enddo
   !$omp end parallel do
 
-  write(*,'(a,F7.3,a,F7.3,a,F7.3,a)') 'Method for interpolation: shape function = ', (float(counter_interpolated)/float(nn))*100.d0, &
+  lag_nwarn_maxelev = nwarn
+  lag_max_overshoot = maxover
+
+  if (lag_verbose) write(*,'(a,F7.3,a,F7.3,a,F7.3,a)') 'Method for interpolation: shape function = ', (float(counter_interpolated)/float(nn))*100.d0, &
                                       ' %, average = ', (float(counter_averaged)/float(nn))*100.d0, &
                                       ' %, closest = ', (float(counter_closest)/float(nn))*100.d0,' %'
 

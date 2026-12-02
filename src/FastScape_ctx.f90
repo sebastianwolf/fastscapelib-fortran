@@ -65,6 +65,11 @@ module FastScapeContext
   type (cloud)     :: cl
   type (FEgrid)    :: grid
 
+  ! diagnostics of the lagrangian advection (Advect3d_lag), summarised in one line per advection step
+  logical :: lag_verbose = .false.   ! set to .true. to get the detailed per-routine output again
+  integer :: lag_nout, lag_ninject, lag_nremove, lag_nwarn_maxelev
+  double precision :: lag_max_overshoot
+
   ! == array_append 
   interface array_affix
      subroutine array_affix_dp(a,a_append)

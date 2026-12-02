@@ -263,12 +263,17 @@ totaltime = totaltime + dt
     timeAdvect = timeAdvect + time_out-time_in
   endif
 
-  if (runUplift) then
+  if (runUplift .and. .not. runLagToEul) then ! the lag2eul update includes uplift, so we don't want to double count it
     call cpu_time (time_in)
     call Uplift()
     call cpu_time (time_out)
     timeUplift = timeUplift + time_out-time_in
   endif
+
+  if (low_sealevel_at_shallow_sea) then
+    call Correct_sealevel_at_shallow_sea()
+  endif
+ 
 
  if (runLagToEul) then
     allocate(h_before_sp(nn),b_before_sp(nn),etot_before_sp(nn),erate_before_sp(nn))
